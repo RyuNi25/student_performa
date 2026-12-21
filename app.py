@@ -1,12 +1,27 @@
 from pathlib import Path
+import logging
+import warnings
 
-import joblib
-import pandas as pd
 import streamlit as st
 
 
 # Model hasil evaluasi notebook, bukan model yang dilatih ulang saat aplikasi berjalan.
-MODEL_PATH = Path(__file__).resolve().parent / "model" / "dropout_model.joblib"
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_CANDIDATES = [
+    BASE_DIR / "dropout_model.joblib",
+    BASE_DIR / "model" / "dropout_model.joblib",
+]
+LOGGER = logging.getLogger(__name__)
+
+
+def resolve_model_path():
+    for path in MODEL_CANDIDATES:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(
+        "dropout_model.joblib tidak ditemukan. Letakkan di sebelah app.py "
+        "atau di folder model/."
+    )
 EXPECTED_FEATURES = [
     "Previous_qualification_grade",
     "Admission_grade",
@@ -40,15 +55,38 @@ FIELD_LABELS = {
 
 
 @st.cache_resource
-def load_model():
-    artifact = joblib.load(MODEL_PATH)
-    if artifact["features"] != EXPECTED_FEATURES:
+def load_model(model_path, modified_ns):
+    # Impor di sini supaya masalah dependensi tampil sebagai pesan yang jelas.
+    import joblib
+    from sklearn.exceptions import InconsistentVersionWarning
+
+    # Jangan melakukan inferensi diam-diam dengan versi scikit-learn berbeda.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", InconsistentVersionWarning)
+            artifact = joblib.load(model_path)
+    except InconsistentVersionWarning as err:
+        raise RuntimeError(
+            f"Model disimpan menggunakan scikit-learn {err.original_sklearn_version}, "
+            f"tetapi aplikasi menggunakan {err.current_sklearn_version}. "
+            "Samakan versi scikit-learn pada requirements.txt dengan versi saat training."
+        ) from err
+
+    if not isinstance(artifact, dict):
+        raise ValueError("Format model harus berupa dictionary hasil ekspor notebook.")
+    if not {"model", "features", "model_name"}.issubset(artifact):
+        raise ValueError("Artefak harus memuat model, features, dan model_name.")
+    if list(artifact["features"]) != EXPECTED_FEATURES:
         raise ValueError("Urutan fitur artefak berbeda dari skema aplikasi.")
     model = artifact["model"]
+    if not hasattr(model, "predict") or not hasattr(model, "predict_proba"):
+        raise ValueError("Artefak tidak mendukung prediksi klasifikasi.")
     if list(model.classes_) != [0, 1]:
         raise ValueError("Kelas model tidak sesuai dengan target Graduate/Dropout.")
     if artifact["model_name"] != "Gradient Boosting":
         raise ValueError("Artefak bukan Gradient Boosting hasil evaluasi proyek.")
+    if hasattr(model, "feature_names_in_") and list(model.feature_names_in_) != EXPECTED_FEATURES:
+        raise ValueError("Nama fitur estimator tidak sesuai urutan fitur notebook.")
     return artifact
 
 
@@ -79,6 +117,8 @@ def validate_input(values):
 
 
 def predict_student(artifact, values):
+    import pandas as pd
+
     # DataFrame menjamin nama serta susunan fitur identik dengan notebook.
     row = pd.DataFrame([values], columns=artifact["features"])
     model = artifact["model"]
@@ -140,11 +180,16 @@ def main():
     st.caption("Masukkan data akademik yang telah diverifikasi. Nilai awal formulir hanya contoh dan dapat disesuaikan.")
 
     try:
-        artifact = load_model()
-    except (FileNotFoundError, KeyError, ValueError, OSError, ImportError, ModuleNotFoundError) as error:
-        st.error("Model tidak dapat dimuat. Pastikan file model/dropout_model.joblib tersedia dan versi library sesuai requirements.txt.")
+        model_path = resolve_model_path()
+        artifact = load_model(str(model_path), model_path.stat().st_mtime_ns)
+    except Exception as error:
+        LOGGER.exception("Gagal memuat model dropout")
+        st.error(
+            "Model tidak dapat dimuat. Periksa file dropout_model.joblib "
+            "dan versi dependencies pada requirements.txt."
+        )
         with st.expander("Detail teknis"):
-            st.code(str(error), language="text")
+            st.code(f"{type(error).__name__}: {error}", language="text")
         st.stop()
 
     left, right = st.columns([1.15, 1], gap="large")
@@ -208,13 +253,21 @@ def main():
                 for error in errors:
                     st.error(error)
             else:
-                prediction, score = predict_student(artifact, values)
-                st.session_state["analysis_result"] = {
-                    "prediction": prediction,
-                    "score": score,
-                    "values": values,
-                    "outside": outside,
-                }
+                try:
+                    prediction, score = predict_student(artifact, values)
+                except Exception as error:
+                    LOGGER.exception("Gagal menjalankan inferensi")
+                    st.session_state["analysis_result"] = None
+                    st.error("Prediksi gagal. Periksa format model dan kompatibilitas dependencies.")
+                    with st.expander("Detail teknis prediksi"):
+                        st.code(f"{type(error).__name__}: {error}", language="text")
+                else:
+                    st.session_state["analysis_result"] = {
+                        "prediction": prediction,
+                        "score": score,
+                        "values": values,
+                        "outside": outside,
+                    }
 
     with right:
         st.subheader("Hasil analisis")
